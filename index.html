@@ -1,0 +1,1038 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>切水果 — MediaPipe</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #0a0a0f;
+      overflow: hidden;
+      font-family: 'Segoe UI', sans-serif;
+      user-select: none;
+    }
+    #gameCanvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+    /* 攝影機小視窗 */
+    #camContainer {
+      position: fixed;
+      top: 16px;
+      left: 16px;
+      width: 160px;
+      height: 120px;
+      border: 1.5px solid rgba(255,255,255,0.2);
+      border-radius: 10px;
+      overflow: hidden;
+      z-index: 10;
+      background: #000;
+      box-shadow: 0 2px 12px rgba(0,0,0,0.5);
+      opacity: 0.75;
+    }
+    #camContainer video,
+    #camContainer canvas {
+      position: absolute;
+      top: 0; left: 0;
+      width: 100%; height: 100%;
+      transform: scaleX(-1);
+    }
+    #overlayCanvas { z-index: 2; }
+    /* 載入提示 */
+    #loadingScreen {
+      position: fixed;
+      inset: 0;
+      background: linear-gradient(135deg,#0a0a1a,#1a0a2a);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+      color: #fff;
+    }
+    #loadingScreen h1 {
+      font-size: 2.5rem;
+      margin-bottom: 1rem;
+      background: linear-gradient(90deg,#ff6b6b,#ffd93d,#6bcb77);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .spinner {
+      width: 48px; height: 48px;
+      border: 5px solid rgba(255,255,255,0.2);
+      border-top-color: #ffd93d;
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+      margin-top: 1rem;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+
+<!-- 載入提示 -->
+<div id="loadingScreen">
+  <h1>🍉 切水果</h1>
+  <p style="color:#aaa;font-size:1rem;">正在啟動攝影機與 MediaPipe…</p>
+  <div class="spinner"></div>
+</div>
+
+<!-- 遊戲主 Canvas -->
+<canvas id="gameCanvas"></canvas>
+
+<!-- 攝影機小視窗 -->
+<div id="camContainer">
+  <video id="camVideo" autoplay playsinline muted></video>
+  <canvas id="overlayCanvas"></canvas>
+</div>
+
+<!-- MediaPipe CDN -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+<script>
+// ============================================================
+//  工具函式
+// ============================================================
+const rand = (a, b) => Math.random() * (b - a) + a;
+const randInt = (a, b) => Math.floor(rand(a, b + 1));
+const dist = (x1, y1, x2, y2) => Math.hypot(x2 - x1, y2 - y1);
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+// ============================================================
+//  Canvas 設定
+// ============================================================
+const gc = document.getElementById('gameCanvas');
+const ctx = gc.getContext('2d');
+
+function resizeCanvas() {
+  gc.width = window.innerWidth;
+  gc.height = window.innerHeight;
+}
+resizeCanvas();
+window.addEventListener('resize', resizeCanvas);
+
+// ============================================================
+//  水果定義
+// ============================================================
+const FRUIT_TYPES = [
+  {
+    name: '西瓜', radius: 60,
+    draw(ctx, x, y, r, rot) {
+      ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+      // 外皮
+      ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2);
+      const g = ctx.createRadialGradient(-r*0.3,-r*0.3,r*0.1,0,0,r);
+      g.addColorStop(0,'#6dd44a'); g.addColorStop(0.7,'#3aa320'); g.addColorStop(1,'#1e6b0d');
+      ctx.fillStyle = g; ctx.fill();
+      // 條紋
+      ctx.strokeStyle = 'rgba(0,80,0,0.4)'; ctx.lineWidth = r*0.12;
+      for(let i=0;i<3;i++){
+        ctx.beginPath();
+        ctx.moveTo(-r*Math.cos(i*1.1-0.5),-r*Math.sin(i*1.1-0.5));
+        ctx.lineTo(r*Math.cos(i*1.1-0.5+0.3),r*Math.sin(i*1.1-0.5+0.3));
+        ctx.stroke();
+      }
+      ctx.restore();
+    },
+    drawHalf(ctx, x, y, r, side) {
+      ctx.save(); ctx.translate(x, y);
+      ctx.beginPath();
+      if(side===0) { ctx.arc(0,0,r,Math.PI/2,Math.PI*3/2); ctx.closePath(); }
+      else { ctx.arc(0,0,r,-Math.PI/2,Math.PI/2); ctx.closePath(); }
+      const g = ctx.createRadialGradient(0,0,r*0.1,0,0,r);
+      g.addColorStop(0,'#ff4d4d'); g.addColorStop(0.6,'#e03030'); g.addColorStop(1,'#a01010');
+      ctx.fillStyle = g; ctx.fill();
+      // 瓜皮
+      ctx.strokeStyle='#3aa320'; ctx.lineWidth=r*0.18;
+      if(side===0){ctx.beginPath();ctx.moveTo(0,-r);ctx.lineTo(0,r);ctx.stroke();}
+      else{ctx.beginPath();ctx.moveTo(0,-r);ctx.lineTo(0,r);ctx.stroke();}
+      // 籽
+      ctx.fillStyle='#111';
+      const seeds = side===0?[[-r*0.3,-r*0.1],[-r*0.5,r*0.3],[-r*0.15,r*0.45]]:[[r*0.3,-r*0.1],[r*0.5,r*0.3],[r*0.15,r*0.45]];
+      seeds.forEach(([sx,sy])=>{ctx.beginPath();ctx.ellipse(sx,sy,r*0.06,r*0.1,0.3,0,Math.PI*2);ctx.fill();});
+      ctx.restore();
+    },
+    score: 2, color:'#e03030'
+  },
+  {
+    name: '蘋果', radius: 48,
+    draw(ctx, x, y, r, rot) {
+      ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+      ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2);
+      const g = ctx.createRadialGradient(-r*0.3,-r*0.3,r*0.05,0,0,r);
+      g.addColorStop(0,'#ff6b6b'); g.addColorStop(0.6,'#e02020'); g.addColorStop(1,'#900');
+      ctx.fillStyle = g; ctx.fill();
+      // 蒂
+      ctx.strokeStyle='#5a3000'; ctx.lineWidth=3;
+      ctx.beginPath(); ctx.moveTo(0,-r); ctx.quadraticCurveTo(r*0.3,-r-r*0.4,r*0.1,-r-r*0.6); ctx.stroke();
+      // 葉
+      ctx.fillStyle='#3a9'; ctx.beginPath();
+      ctx.ellipse(r*0.15,-r-r*0.35,r*0.22,r*0.12,-0.5,0,Math.PI*2); ctx.fill();
+      ctx.restore();
+    },
+    drawHalf(ctx, x, y, r, side) {
+      ctx.save(); ctx.translate(x, y);
+      ctx.beginPath();
+      if(side===0){ctx.arc(0,0,r,Math.PI/2,Math.PI*3/2);ctx.closePath();}
+      else{ctx.arc(0,0,r,-Math.PI/2,Math.PI/2);ctx.closePath();}
+      const g=ctx.createRadialGradient(0,0,r*0.1,0,0,r);
+      g.addColorStop(0,'#ffe0d0');g.addColorStop(1,'#ffb090');
+      ctx.fillStyle=g;ctx.fill();
+      ctx.strokeStyle='#e02020';ctx.lineWidth=r*0.15;
+      ctx.beginPath();ctx.moveTo(0,-r);ctx.lineTo(0,r);ctx.stroke();
+      ctx.restore();
+    },
+    score: 1, color:'#ff6b6b'
+  },
+  {
+    name: '橘子', radius: 46,
+    draw(ctx, x, y, r, rot) {
+      ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+      ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2);
+      const g = ctx.createRadialGradient(-r*0.2,-r*0.2,r*0.05,0,0,r);
+      g.addColorStop(0,'#ffa040'); g.addColorStop(0.7,'#e06000'); g.addColorStop(1,'#a03000');
+      ctx.fillStyle = g; ctx.fill();
+      ctx.strokeStyle='rgba(0,0,0,0.15)'; ctx.lineWidth=1.5;
+      for(let i=0;i<8;i++){
+        ctx.beginPath();ctx.moveTo(0,0);
+        ctx.lineTo(r*Math.cos(i*Math.PI/4),r*Math.sin(i*Math.PI/4));ctx.stroke();
+      }
+      ctx.restore();
+    },
+    drawHalf(ctx, x, y, r, side) {
+      ctx.save(); ctx.translate(x, y);
+      ctx.beginPath();
+      if(side===0){ctx.arc(0,0,r,Math.PI/2,Math.PI*3/2);ctx.closePath();}
+      else{ctx.arc(0,0,r,-Math.PI/2,Math.PI/2);ctx.closePath();}
+      const g=ctx.createRadialGradient(0,0,r*0.1,0,0,r);
+      g.addColorStop(0,'#ffe08a');g.addColorStop(1,'#ffb030');
+      ctx.fillStyle=g;ctx.fill();
+      ctx.strokeStyle='#e06000';ctx.lineWidth=r*0.12;
+      ctx.beginPath();ctx.moveTo(0,-r);ctx.lineTo(0,r);ctx.stroke();
+      ctx.restore();
+    },
+    score: 1, color:'#e06000'
+  },
+  {
+    name: '草莓', radius: 44,
+    draw(ctx, x, y, r, rot) {
+      ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+      ctx.beginPath();
+      ctx.moveTo(0, r);
+      ctx.bezierCurveTo(r*1.1, r*0.4, r*1.1, -r*0.3, r*0.3, -r*0.5);
+      ctx.bezierCurveTo(r*0.1, -r*0.9, -r*0.1, -r*0.9, -r*0.3, -r*0.5);
+      ctx.bezierCurveTo(-r*1.1, -r*0.3, -r*1.1, r*0.4, 0, r);
+      const g=ctx.createRadialGradient(-r*0.2,-r*0.2,r*0.05,0,0,r);
+      g.addColorStop(0,'#ff8080');g.addColorStop(0.6,'#e02020');g.addColorStop(1,'#900');
+      ctx.fillStyle=g;ctx.fill();
+      // 小點（固定位置）
+      ctx.fillStyle='rgba(255,255,180,0.7)';
+      const seedPos=[[-0.2,-0.3],[0.3,0.1],[-0.35,0.25],[0.15,-0.5],[0.4,-0.25],[-0.1,0.5],[0.25,0.45],[-0.4,-0.05]];
+      seedPos.forEach(([sx,sy])=>{
+        ctx.beginPath();ctx.arc(sx*r,sy*r,r*0.05,0,Math.PI*2);ctx.fill();
+      });
+      // 葉
+      ctx.fillStyle='#2a8'; ctx.strokeStyle='#1a6'; ctx.lineWidth=1.5;
+      [-0.5,0,0.5].forEach(a=>{
+        ctx.save();ctx.rotate(a);
+        ctx.beginPath();ctx.ellipse(0,-r*0.7,r*0.2,r*0.45,0,0,Math.PI*2);
+        ctx.fill();ctx.stroke();ctx.restore();
+      });
+      ctx.restore();
+    },
+    drawHalf(ctx, x, y, r, side) {
+      ctx.save(); ctx.translate(x, y);
+      ctx.beginPath();
+      if(side===0){ctx.arc(0,0,r,Math.PI/2,Math.PI*3/2);ctx.closePath();}
+      else{ctx.arc(0,0,r,-Math.PI/2,Math.PI/2);ctx.closePath();}
+      const g=ctx.createRadialGradient(0,0,r*0.1,0,0,r);
+      g.addColorStop(0,'#ffe0e0');g.addColorStop(1,'#ff8080');
+      ctx.fillStyle=g;ctx.fill();
+      ctx.strokeStyle='#e02020';ctx.lineWidth=r*0.12;
+      ctx.beginPath();ctx.moveTo(0,-r);ctx.lineTo(0,r);ctx.stroke();
+      ctx.restore();
+    },
+    score: 1, color:'#e02020'
+  },
+  {
+    name: '香蕉', radius: 46,
+    draw(ctx, x, y, r, rot) {
+      ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+      ctx.beginPath();
+      ctx.moveTo(-r*0.9, r*0.3);
+      ctx.quadraticCurveTo(-r*0.2, -r*1.1, r*0.9, -r*0.3);
+      ctx.quadraticCurveTo(r*0.6, r*0.2, r*0.3, r*0.5);
+      ctx.quadraticCurveTo(-r*0.2, -r*0.5, -r*0.9, r*0.3);
+      const g=ctx.createLinearGradient(-r*0.9,0,r*0.9,0);
+      g.addColorStop(0,'#f0d000');g.addColorStop(0.5,'#ffe030');g.addColorStop(1,'#e0a000');
+      ctx.fillStyle=g;ctx.fill();
+      ctx.strokeStyle='rgba(0,0,0,0.2)';ctx.lineWidth=1.5;ctx.stroke();
+      ctx.restore();
+    },
+    drawHalf(ctx, x, y, r, side) {
+      ctx.save(); ctx.translate(x, y);
+      ctx.beginPath();
+      if(side===0){ctx.arc(0,0,r,Math.PI/2,Math.PI*3/2);ctx.closePath();}
+      else{ctx.arc(0,0,r,-Math.PI/2,Math.PI/2);ctx.closePath();}
+      const g=ctx.createRadialGradient(0,0,r*0.1,0,0,r);
+      g.addColorStop(0,'#fff8b0');g.addColorStop(1,'#ffe030');
+      ctx.fillStyle=g;ctx.fill();
+      ctx.strokeStyle='#e0a000';ctx.lineWidth=r*0.12;
+      ctx.beginPath();ctx.moveTo(0,-r);ctx.lineTo(0,r);ctx.stroke();
+      ctx.restore();
+    },
+    score: 1, color:'#ffe030'
+  },
+  {
+    name: '鳳梨', radius: 50,
+    draw(ctx, x, y, r, rot) {
+      ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+      ctx.beginPath(); ctx.ellipse(0, r*0.1, r*0.7, r, 0, 0, Math.PI*2);
+      const g=ctx.createRadialGradient(-r*0.2,-r*0.2,r*0.05,0,0,r);
+      g.addColorStop(0,'#ffe060');g.addColorStop(0.7,'#e0a010');g.addColorStop(1,'#a06000');
+      ctx.fillStyle=g;ctx.fill();
+      // 格紋
+      ctx.strokeStyle='rgba(0,0,0,0.2)';ctx.lineWidth=1.2;
+      for(let i=-3;i<=3;i++){ctx.beginPath();ctx.moveTo(i*r*0.2,-r);ctx.lineTo(i*r*0.2,r);ctx.stroke();}
+      for(let i=-3;i<=3;i++){ctx.beginPath();ctx.moveTo(-r*0.7,i*r*0.25);ctx.lineTo(r*0.7,i*r*0.25);ctx.stroke();}
+      // 葉冠
+      ctx.fillStyle='#2a8';
+      [-0.4,0,0.4].forEach(a=>{
+        ctx.save();ctx.rotate(a);
+        ctx.beginPath();ctx.moveTo(0,-r);ctx.lineTo(-r*0.12,-r-r*0.55);ctx.lineTo(r*0.12,-r-r*0.55);ctx.closePath();
+        ctx.fill();ctx.restore();
+      });
+      ctx.restore();
+    },
+    drawHalf(ctx, x, y, r, side) {
+      ctx.save(); ctx.translate(x, y);
+      ctx.beginPath();
+      if(side===0){ctx.arc(0,0,r,Math.PI/2,Math.PI*3/2);ctx.closePath();}
+      else{ctx.arc(0,0,r,-Math.PI/2,Math.PI/2);ctx.closePath();}
+      const g=ctx.createRadialGradient(0,0,r*0.1,0,0,r);
+      g.addColorStop(0,'#fffad0');g.addColorStop(1,'#ffe060');
+      ctx.fillStyle=g;ctx.fill();
+      ctx.strokeStyle='#e0a010';ctx.lineWidth=r*0.12;
+      ctx.beginPath();ctx.moveTo(0,-r);ctx.lineTo(0,r);ctx.stroke();
+      ctx.restore();
+    },
+    score: 2, color:'#e0a010'
+  }
+];
+
+// ============================================================
+//  炸彈定義
+// ============================================================
+const BOMB = {
+  name: '炸彈', radius: 46,
+  draw(ctx, x, y, r, rot) {
+    ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+    // 彈體
+    ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2);
+    const g = ctx.createRadialGradient(-r*0.3,-r*0.3,r*0.05,0,0,r);
+    g.addColorStop(0,'#555'); g.addColorStop(0.6,'#222'); g.addColorStop(1,'#000');
+    ctx.fillStyle = g; ctx.fill();
+    // 高光
+    ctx.beginPath(); ctx.arc(-r*0.28,-r*0.28,r*0.18,0,Math.PI*2);
+    ctx.fillStyle='rgba(255,255,255,0.25)'; ctx.fill();
+    // 引線底座
+    ctx.fillStyle='#888';
+    ctx.beginPath(); ctx.ellipse(r*0.18,-r*0.82,r*0.12,r*0.1,0.4,0,Math.PI*2); ctx.fill();
+    // 引線
+    ctx.strokeStyle='#c8a060'; ctx.lineWidth=r*0.07; ctx.lineCap='round';
+    ctx.beginPath();
+    ctx.moveTo(r*0.18,-r*0.9);
+    ctx.quadraticCurveTo(r*0.6,-r*1.1,r*0.3,-r*1.45);
+    ctx.stroke();
+    // 火花（閃爍）
+    const spark = (performance.now() / 80) % (Math.PI * 2);
+    ctx.save();
+    ctx.translate(r*0.3,-r*1.45);
+    for(let i=0;i<6;i++){
+      const a=i*Math.PI/3+spark, len=r*(0.12+Math.sin(spark*3+i)*0.07);
+      ctx.beginPath();
+      ctx.moveTo(0,0);
+      ctx.lineTo(Math.cos(a)*len, Math.sin(a)*len);
+      ctx.strokeStyle=`hsl(${40+i*20},100%,${60+Math.sin(spark+i)*20}%)`;
+      ctx.lineWidth=r*0.06;
+      ctx.stroke();
+    }
+    ctx.restore();
+    // 危險文字
+    ctx.font = `bold ${r*0.5}px serif`;
+    ctx.fillStyle='rgba(255,80,80,0.9)';
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText('💣',0,0);
+    ctx.restore();
+  }
+};
+
+// ============================================================
+//  遊戲狀態
+// ============================================================
+const STATE = { START:0, PLAYING:1, OVER:2 };
+let gameState = STATE.START;
+let score = 0;
+let misses = 0;
+const MAX_MISSES = 5;
+let fruits = [];       // 包含水果與炸彈
+let particles = [];
+let sliceEffects = [];
+let scorePopups = [];
+let bombFlash = 0;     // 炸彈閃紅畫面計時
+let handPoints = [];
+let trailPoints = [];
+let lastFrameTime = 0;
+let difficultyTimer = 0;
+let spawnInterval = 1800;
+let lastSpawnTime = 0;
+let baseSpeed = 1.0;
+
+// ============================================================
+//  水果 / 炸彈 生成
+// ============================================================
+let fruitIdCounter = 0;
+function spawnFruit() {
+  // 20% 機率生成炸彈
+  const isBomb = Math.random() < 0.20;
+  const type = isBomb ? BOMB : FRUIT_TYPES[randInt(0, FRUIT_TYPES.length - 1)];
+  const r = type.radius;
+  const x = rand(r + 60, gc.width - r - 60);
+  const vx = rand(-2.5, 2.5) * baseSpeed;
+  const vy = rand(-18, -14) * baseSpeed;
+  fruits.push({
+    id: fruitIdCounter++,
+    type,
+    isBomb,
+    x, y: gc.height + r + 10,
+    vx, vy,
+    rot: rand(0, Math.PI * 2),
+    rotV: rand(-0.06, 0.06),
+    r,
+    cut: false,
+    missed: false,
+    halves: null
+  });
+}
+
+// ============================================================
+//  粒子系統
+// ============================================================
+function spawnParticles(x, y, color, count) {
+  for (let i = 0; i < count; i++) {
+    const angle = rand(0, Math.PI * 2);
+    const speed = rand(2, 8);
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - rand(1,3),
+      life: 1.0,
+      decay: rand(0.025, 0.055),
+      r: rand(3, 7),
+      color
+    });
+  }
+}
+
+// ============================================================
+//  爆炸特效
+// ============================================================
+function spawnExplosion(x, y) {
+  // 深色煙霧粒子
+  for (let i = 0; i < 16; i++) {
+    const angle = rand(0, Math.PI * 2);
+    const speed = rand(3, 12);
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - rand(2,5),
+      life: 1.0,
+      decay: rand(0.018, 0.04),
+      r: rand(6, 16),
+      color: `hsl(${randInt(0,40)},80%,${randInt(30,60)}%)`
+    });
+  }
+  // 火星
+  for (let i = 0; i < 12; i++) {
+    const angle = rand(0, Math.PI * 2);
+    const speed = rand(5, 16);
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - rand(3,8),
+      life: 1.0,
+      decay: rand(0.03, 0.07),
+      r: rand(2, 5),
+      color: `hsl(${randInt(30,60)},100%,70%)`
+    });
+  }
+}
+
+// ============================================================
+//  切片 / 炸彈觸發
+// ============================================================
+function sliceFruit(fruit) {
+  if (fruit.cut) return;
+  fruit.cut = true;
+
+  if (fruit.isBomb) {
+    // 炸彈：扣一顆心，爆炸特效，紅色警告
+    misses++;
+    bombFlash = 1.0;
+    spawnExplosion(fruit.x, fruit.y);
+    scorePopups.push({
+      x: fruit.x, y: fruit.y - fruit.r,
+      text: '💥 -1❤️',
+      life: 1.0, vy: -2,
+      color: '#ff4444'
+    });
+    if (misses >= MAX_MISSES) {
+      setTimeout(() => { gameState = STATE.OVER; }, 600);
+    }
+    return;
+  }
+
+  score += fruit.type.score;
+
+  // 切片飛散
+  sliceEffects.push({
+    type: fruit.type,
+    x: fruit.x, y: fruit.y,
+    r: fruit.r,
+    rot: fruit.rot,
+    halves: [
+      { side: 0, x: fruit.x, y: fruit.y, vx: -rand(3,6), vy: rand(-4,-1), rot: fruit.rot, rotV: -0.08, life: 1 },
+      { side: 1, x: fruit.x, y: fruit.y, vx:  rand(3,6), vy: rand(-4,-1), rot: fruit.rot, rotV:  0.08, life: 1 }
+    ],
+    life: 1.0
+  });
+
+  spawnParticles(fruit.x, fruit.y, fruit.type.color, 10);
+
+  scorePopups.push({
+    x: fruit.x, y: fruit.y - fruit.r,
+    text: `+${fruit.type.score}`,
+    life: 1.0,
+    vy: -1.5,
+    color: '#ffd93d'
+  });
+}
+
+// ============================================================
+//  碰撞檢測
+// ============================================================
+function checkCollisions() {
+  if (!handPoints.length) return;
+  for (const fruit of fruits) {
+    if (fruit.cut || fruit.missed) continue;
+    for (const pt of handPoints) {
+      if (dist(pt.x, pt.y, fruit.x, fruit.y) < fruit.r + 18) {
+        sliceFruit(fruit);
+        break;
+      }
+    }
+  }
+}
+
+// ============================================================
+//  更新邏輯
+// ============================================================
+const GRAVITY = 0.45;
+
+function update(dt) {
+  if (gameState !== STATE.PLAYING) return;
+
+  difficultyTimer += dt;
+  // 每 15 秒加速
+  if (difficultyTimer > 15000) {
+    difficultyTimer = 0;
+    baseSpeed = Math.min(baseSpeed + 0.15, 2.5);
+    spawnInterval = Math.max(spawnInterval - 120, 700);
+  }
+
+  // 生成水果
+  if (performance.now() - lastSpawnTime > spawnInterval) {
+    lastSpawnTime = performance.now();
+    const count = Math.random() < 0.3 ? 2 : 1;
+    for (let i = 0; i < count; i++) spawnFruit();
+  }
+
+  // 更新水果
+  for (const fruit of fruits) {
+    if (fruit.cut) continue;
+    fruit.vy += GRAVITY;
+    fruit.x += fruit.vx;
+    fruit.y += fruit.vy;
+    fruit.rot += fruit.rotV;
+
+    // 飛出畫面
+    if (!fruit.missed && fruit.y > gc.height + fruit.r + 20) {
+      fruit.missed = true;
+      if (!fruit.isBomb) {          // 炸彈飛走不扣心
+        misses++;
+        if (misses >= MAX_MISSES) {
+          setTimeout(() => { gameState = STATE.OVER; }, 600);
+        }
+      }
+    }
+  }
+  // 清理已完成水果
+  fruits = fruits.filter(f => !(f.cut && !sliceEffects.find(s => s.type === f.type && Math.abs(s.x - f.x) < 1)) &&
+    !(f.missed && f.y > gc.height + f.r + 100));
+
+  // 更新切片特效
+  for (const se of sliceEffects) {
+    se.life -= 0.008;
+    for (const h of se.halves) {
+      h.vy += GRAVITY * 0.7;
+      h.x += h.vx;
+      h.y += h.vy;
+      h.rot += h.rotV;
+      h.life -= 0.012;
+    }
+  }
+  sliceEffects = sliceEffects.filter(se => se.life > 0 && se.halves.some(h => h.life > 0));
+
+  // 更新粒子
+  for (const p of particles) {
+    p.x += p.vx; p.y += p.vy;
+    p.vy += 0.2;
+    p.life -= p.decay;
+  }
+  particles = particles.filter(p => p.life > 0);
+
+  // 更新分數浮動
+  for (const sp of scorePopups) {
+    sp.y += sp.vy; sp.life -= 0.025;
+  }
+  scorePopups = scorePopups.filter(sp => sp.life > 0);
+
+  // 軌跡淡出
+  trailPoints = trailPoints.filter(t => t.life > 0);
+  trailPoints.forEach(t => t.life -= 0.06);
+
+  // 炸彈紅閃淡出
+  if (bombFlash > 0) bombFlash -= 0.04;
+}
+
+// ============================================================
+//  繪製函式
+// ============================================================
+function drawBackground(withRings) {
+  const grad = ctx.createLinearGradient(0, 0, 0, gc.height);
+  grad.addColorStop(0, '#0d0d1f');
+  grad.addColorStop(1, '#1a0d2e');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, gc.width, gc.height);
+
+  // 裝飾光圈（只在非遊戲畫面繪製）
+  if (withRings) {
+    ctx.save();
+    ctx.globalAlpha = 0.04;
+    for (let i = 0; i < 5; i++) {
+      ctx.beginPath();
+      ctx.arc(gc.width * 0.5, gc.height * 0.4, 200 + i * 80, 0, Math.PI * 2);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 30;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  // 炸彈觸發紅色閃爍
+  if (bombFlash > 0) {
+    ctx.save();
+    ctx.globalAlpha = bombFlash * 0.45;
+    ctx.fillStyle = '#ff0000';
+    ctx.fillRect(0, 0, gc.width, gc.height);
+    ctx.restore();
+  }
+}
+
+function drawBombs() {
+  for (const fruit of fruits) {
+    if (!fruit.isBomb || fruit.cut) continue;
+    fruit.type.draw(ctx, fruit.x, fruit.y, fruit.r, fruit.rot);
+  }
+}
+
+function drawHUD() {
+  const pad = 24;
+
+  // 分數
+  ctx.save();
+  ctx.font = 'bold 38px Segoe UI, sans-serif';
+  ctx.fillStyle = '#fff';
+  ctx.shadowColor = '#ffd93d';
+  ctx.shadowBlur = 18;
+  ctx.fillText(`分數: ${score}`, pad, pad + 38);
+  ctx.restore();
+
+  // 失敗次數（愛心）
+  ctx.save();
+  ctx.font = '32px serif';
+  const heartStr = '❤️'.repeat(MAX_MISSES - misses) + '🖤'.repeat(misses);
+  ctx.fillText(heartStr, pad, pad + 86);
+  ctx.restore();
+}
+
+function drawTrail() {
+  if (trailPoints.length < 2) return;
+  ctx.save();
+  ctx.lineWidth = 4;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  for (let i = 1; i < trailPoints.length; i++) {
+    const t = trailPoints[i];
+    const tp = trailPoints[i - 1];
+    const alpha = t.life * 0.8;
+    ctx.strokeStyle = `rgba(255,255,120,${alpha})`;
+    ctx.shadowColor = `rgba(255,220,50,${alpha})`;
+    ctx.shadowBlur = 10;
+    ctx.beginPath();
+    ctx.moveTo(tp.x, tp.y);
+    ctx.lineTo(t.x, t.y);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawFruits() {
+  for (const fruit of fruits) {
+    if (fruit.cut) continue;
+    fruit.type.draw(ctx, fruit.x, fruit.y, fruit.r, fruit.rot);
+  }
+}
+
+function drawSliceEffects() {
+  for (const se of sliceEffects) {
+    for (const h of se.halves) {
+      if (h.life <= 0) continue;
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, h.life);
+      se.type.drawHalf(ctx, h.x, h.y, se.r, h.side);
+      ctx.restore();
+    }
+  }
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    ctx.save();
+    ctx.globalAlpha = p.life * 0.9;
+    ctx.fillStyle = p.color;
+    ctx.shadowColor = p.color;
+    ctx.shadowBlur = 8;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r * p.life, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawScorePopups() {
+  for (const sp of scorePopups) {
+    ctx.save();
+    ctx.globalAlpha = sp.life;
+    ctx.font = `bold ${28 + (1-sp.life)*16}px Segoe UI`;
+    ctx.fillStyle = sp.color || '#ffd93d';
+    ctx.shadowColor = sp.color || '#ff8c00';
+    ctx.shadowBlur = 12;
+    ctx.textAlign = 'center';
+    ctx.fillText(sp.text, sp.x, sp.y);
+    ctx.restore();
+  }
+}
+
+function drawHandPoints() {
+  if (!handPoints.length) return;
+  ctx.save();
+  for (const pt of handPoints) {
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, 10, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255,200,50,0.5)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,220,80,0.9)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+// ============================================================
+//  開始畫面
+// ============================================================
+function drawStartScreen() {
+  drawBackground(true);
+
+  // 裝飾水果
+  const demo = [
+    { type: FRUIT_TYPES[0], x: gc.width*0.15, y: gc.height*0.45, r: 55, rot: 0.3 },
+    { type: FRUIT_TYPES[2], x: gc.width*0.82, y: gc.height*0.38, r: 48, rot: -0.5 },
+    { type: FRUIT_TYPES[4], x: gc.width*0.5, y: gc.height*0.75, r: 50, rot: 0.1 },
+    { type: FRUIT_TYPES[3], x: gc.width*0.28, y: gc.height*0.68, r: 42, rot: 0.8 },
+    { type: FRUIT_TYPES[5], x: gc.width*0.72, y: gc.height*0.65, r: 52, rot: -0.2 },
+  ];
+  demo.forEach(d => {
+    ctx.save(); ctx.globalAlpha = 0.55;
+    d.type.draw(ctx, d.x, d.y, d.r, d.rot + performance.now()*0.0005);
+    ctx.restore();
+  });
+
+  // 標題
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 80px Segoe UI, sans-serif';
+  const titleGrad = ctx.createLinearGradient(gc.width/2 - 200, 0, gc.width/2 + 200, 0);
+  titleGrad.addColorStop(0,'#ff6b6b');
+  titleGrad.addColorStop(0.5,'#ffd93d');
+  titleGrad.addColorStop(1,'#6bcb77');
+  ctx.fillStyle = titleGrad;
+  ctx.shadowColor = 'rgba(255,200,50,0.7)';
+  ctx.shadowBlur = 30;
+  ctx.fillText('🍉 切水果', gc.width / 2, gc.height * 0.28);
+
+  ctx.font = '26px Segoe UI';
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.shadowBlur = 0;
+  ctx.fillText('用雙手切開飛來的水果！', gc.width / 2, gc.height * 0.38);
+
+  ctx.font = '20px Segoe UI';
+  ctx.fillStyle = 'rgba(200,200,255,0.7)';
+  ctx.fillText(`未切到超過 ${MAX_MISSES} 次遊戲結束`, gc.width / 2, gc.height * 0.44);
+
+  // 按鈕
+  const bx = gc.width/2, by = gc.height*0.57, bw = 220, bh = 60;
+  const btnGrad = ctx.createLinearGradient(bx-bw/2, by-bh/2, bx+bw/2, by+bh/2);
+  btnGrad.addColorStop(0,'#ff6b6b'); btnGrad.addColorStop(1,'#ffd93d');
+  ctx.fillStyle = btnGrad;
+  ctx.shadowColor = '#ff9900'; ctx.shadowBlur = 20;
+  ctx.beginPath();
+  ctx.roundRect(bx - bw/2, by - bh/2, bw, bh, 30);
+  ctx.fill();
+  ctx.font = 'bold 26px Segoe UI';
+  ctx.fillStyle = '#fff';
+  ctx.shadowBlur = 0;
+  ctx.fillText('開始遊戲', bx, by + 9);
+
+  ctx.restore();
+  startBtnBounds = {x: gc.width/2 - 110, y: gc.height*0.57 - 30, w: 220, h: 60};
+}
+
+let startBtnBounds = null;
+
+// ============================================================
+//  結束畫面
+// ============================================================
+function drawGameOverScreen() {
+  drawBackground(true);
+
+  // 暗化
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.65)';
+  ctx.fillRect(0, 0, gc.width, gc.height);
+
+  ctx.textAlign = 'center';
+
+  // 標題
+  ctx.font = 'bold 72px Segoe UI';
+  ctx.fillStyle = '#ff4444';
+  ctx.shadowColor = '#ff0000'; ctx.shadowBlur = 30;
+  ctx.fillText('遊戲結束', gc.width / 2, gc.height * 0.3);
+
+  // 分數
+  ctx.font = 'bold 52px Segoe UI';
+  ctx.fillStyle = '#ffd93d';
+  ctx.shadowColor = '#ff8c00'; ctx.shadowBlur = 20;
+  ctx.fillText(`最終分數: ${score}`, gc.width / 2, gc.height * 0.44);
+
+  // 等級評語
+  let comment = '';
+  if      (score >= 30) comment = '🏆 水果大師！';
+  else if (score >= 20) comment = '⭐ 非常厲害！';
+  else if (score >= 10) comment = '👍 繼續加油！';
+  else                  comment = '🌱 再試一次吧！';
+  ctx.font = '32px Segoe UI';
+  ctx.fillStyle = '#aaffaa';
+  ctx.shadowBlur = 10;
+  ctx.fillText(comment, gc.width / 2, gc.height * 0.54);
+
+  // 再玩一次按鈕
+  const bx = gc.width/2, by = gc.height*0.67, bw = 240, bh = 62;
+  const btnGrad = ctx.createLinearGradient(bx-bw/2, by-bh/2, bx+bw/2, by+bh/2);
+  btnGrad.addColorStop(0,'#6bcb77'); btnGrad.addColorStop(1,'#4caf50');
+  ctx.fillStyle = btnGrad;
+  ctx.shadowColor = '#00ff80'; ctx.shadowBlur = 20;
+  ctx.beginPath();
+  ctx.roundRect(bx - bw/2, by - bh/2, bw, bh, 30);
+  ctx.fill();
+  ctx.font = 'bold 26px Segoe UI';
+  ctx.fillStyle = '#fff';
+  ctx.shadowBlur = 0;
+  ctx.fillText('再玩一次', bx, by + 9);
+
+  ctx.restore();
+  restartBtnBounds = {x: gc.width/2 - 120, y: gc.height*0.67 - 31, w: 240, h: 62};
+}
+
+let restartBtnBounds = null;
+
+// ============================================================
+//  重置遊戲
+// ============================================================
+function resetGame() {
+  score = 0; misses = 0; bombFlash = 0;
+  fruits = []; particles = []; sliceEffects = []; scorePopups = []; trailPoints = [];
+  difficultyTimer = 0; spawnInterval = 1800; baseSpeed = 1.0;
+  lastSpawnTime = performance.now();
+  gameState = STATE.PLAYING;
+}
+
+// ============================================================
+//  點擊事件（開始/重置按鈕）
+// ============================================================
+gc.addEventListener('click', (e) => {
+  const rect = gc.getBoundingClientRect();
+  const mx = (e.clientX - rect.left) * (gc.width / rect.width);
+  const my = (e.clientY - rect.top)  * (gc.height / rect.height);
+
+  if (gameState === STATE.START && startBtnBounds) {
+    const b = startBtnBounds;
+    if (mx>=b.x && mx<=b.x+b.w && my>=b.y && my<=b.y+b.h) resetGame();
+  }
+  if (gameState === STATE.OVER && restartBtnBounds) {
+    const b = restartBtnBounds;
+    if (mx>=b.x && mx<=b.x+b.w && my>=b.y && my<=b.y+b.h) resetGame();
+  }
+});
+
+// ============================================================
+//  主渲染迴圈
+// ============================================================
+function render(ts) {
+  const dt = ts - lastFrameTime;
+  lastFrameTime = ts;
+  update(dt);
+
+  if (gameState === STATE.START) {
+    drawStartScreen();
+  } else if (gameState === STATE.PLAYING) {
+    drawBackground(false);
+    drawTrail();
+    drawFruits();
+    drawBombs();
+    drawSliceEffects();
+    drawParticles();
+    drawScorePopups();
+    drawHandPoints();
+    drawHUD();
+  } else if (gameState === STATE.OVER) {
+    drawGameOverScreen();
+  }
+
+  requestAnimationFrame(render);
+}
+requestAnimationFrame(render);
+
+// ============================================================
+//  MediaPipe Hands 設定
+// ============================================================
+const videoEl = document.getElementById('camVideo');
+const overlayEl = document.getElementById('overlayCanvas');
+const octx = overlayEl.getContext('2d');
+
+const hands = new Hands({
+  locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+});
+
+hands.setOptions({
+  maxNumHands: 2,
+  modelComplexity: 0,
+  minDetectionConfidence: 0.6,
+  minTrackingConfidence: 0.5
+});
+
+// 只偵測 5 個指尖（拇指尖、食指尖、中指尖、無名指尖、小指尖）
+const FINGERTIP_INDICES = [4, 8, 12, 16, 20];
+
+// 平滑緩衝：對每根手指尖做低通濾波
+const SMOOTH_FACTOR = 0.45; // 0=完全跟隨, 1=完全不動；值越小越靈敏但越抖
+let smoothedPoints = {}; // key: handIdx_fingerIdx -> {x, y}
+
+hands.onResults((results) => {
+  const W = overlayEl.width = overlayEl.offsetWidth;
+  const H = overlayEl.height = overlayEl.offsetHeight;
+
+  octx.clearRect(0, 0, W, H);
+
+  // 繪製骨骼（小視窗）
+  if (results.multiHandLandmarks) {
+    for (const landmarks of results.multiHandLandmarks) {
+      drawConnectors(octx, landmarks, HAND_CONNECTIONS, { color:'#00ff80', lineWidth:2 });
+      // 只高亮 5 個指尖
+      FINGERTIP_INDICES.forEach(idx => {
+        const lm = landmarks[idx];
+        if (!lm) return;
+        octx.beginPath();
+        octx.arc(lm.x * W, lm.y * H, 5, 0, Math.PI * 2);
+        octx.fillStyle = '#ff0';
+        octx.fill();
+      });
+    }
+  }
+
+  // 映射到遊戲 Canvas 座標，加入平滑插值
+  handPoints = [];
+  if (results.multiHandLandmarks) {
+    results.multiHandLandmarks.forEach((landmarks, hi) => {
+      FINGERTIP_INDICES.forEach((idx, fi) => {
+        const lm = landmarks[idx];
+        if (!lm) return;
+        const rawX = (1 - lm.x) * gc.width;
+        const rawY = lm.y * gc.height;
+        const key = `${hi}_${fi}`;
+        if (!smoothedPoints[key]) {
+          smoothedPoints[key] = { x: rawX, y: rawY };
+        } else {
+          smoothedPoints[key].x += (rawX - smoothedPoints[key].x) * (1 - SMOOTH_FACTOR);
+          smoothedPoints[key].y += (rawY - smoothedPoints[key].y) * (1 - SMOOTH_FACTOR);
+        }
+        handPoints.push({ x: smoothedPoints[key].x, y: smoothedPoints[key].y });
+      });
+    });
+    // 清理不再出現的手
+    if (results.multiHandLandmarks.length === 0) smoothedPoints = {};
+  } else {
+    smoothedPoints = {};
+  }
+
+  // 軌跡：取第一手的食指尖（index 8），使用平滑後座標
+  const smoothedIndex = smoothedPoints['0_1']; // 食指尖
+  if (smoothedIndex) {
+    trailPoints.push({ x: smoothedIndex.x, y: smoothedIndex.y, life: 1.0 });
+    if (trailPoints.length > 24) trailPoints.shift();
+  }
+
+  if (gameState === STATE.PLAYING) checkCollisions();
+});
+
+// Camera
+const camera = new Camera(videoEl, {
+  onFrame: async () => { await hands.send({ image: videoEl }); },
+  width: 320, height: 240
+});
+
+camera.start().then(() => {
+  document.getElementById('loadingScreen').style.display = 'none';
+}).catch(err => {
+  console.error('攝影機啟動失敗:', err);
+  document.getElementById('loadingScreen').innerHTML =
+    `<h1 style="color:#f55">攝影機啟動失敗</h1>
+     <p style="color:#aaa;margin-top:12px">請允許瀏覽器存取攝影機，然後重新整理頁面</p>`;
+});
+</script>
+</body>
+</html>
